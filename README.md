@@ -21,6 +21,7 @@ Switch between Claude Code accounts from the VS Code sidebar, and keep the same 
 - **Add accounts** through the official `claude auth login` flow.
 - **Switch** to an account, or **Unlink** to go back to the default, in one click. New terminals and Claude Code chats use it; chats already open are reopened on the new account with the same session.
 - **Shared sessions and memory.** `--resume`, project memory, `CLAUDE.md`, skills and plugins are the same for every account.
+- **`/switch-account` in the Claude Code CLI** (opt-in): switch without leaving the terminal; the session restarts on the new account, same conversation.
 - **Status bar** item showing the active account and its usage, e.g. `Personal 42%, 63%`.
 - **Install help** when the Claude Code CLI is missing.
 

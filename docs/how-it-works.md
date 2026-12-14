@@ -35,11 +35,29 @@ New Claude Code chats pick up the new account right away. Chats that are already
 - Chats open and idle: the window reloads, and Claude Code reopens every tab with the same session, now on the new account. This works because sessions are shared between accounts.
 - A chat still working: you choose **Reload Now** (the reply in progress stops; ask the chat to continue after it reopens) or **Reload When Idle** (the window reloads once every chat has been quiet for a few seconds).
 
-When the switch happens in another window, this window follows the same rules and always waits for its chats to finish. Whether a chat is working comes from the status Claude Code records for each chat (`sessions/<pid>.json`); for older versions without it, the extension guesses from the CPU time of the chat and its tools. On Windows it asks instead.
+When the switch happens in another window, this window follows the same rules and always waits for its chats to finish. Whether a chat is working comes from the status Claude Code records for each chat (`sessions/<pid>.json`); for older versions without it, the extension guesses from the CPU time of the chat and its tools. When it cannot tell, it asks instead.
 
 `claude` processes running in terminals keep their account until you restart them.
 
 Terminals started from a card with **Start Claude** or **Terminal** stay on that card's account, whichever account is active.
+
+## /switch-account in the Claude Code CLI
+
+A running `claude` reads `CLAUDE_CONFIG_DIR` only when it starts, so switching from inside it means switching and restarting that session. **Install /switch-account** (`claudeSwitch.cliIntegration`) writes two things, and **Remove** deletes them again (files not created by the extension are never touched):
+
+- `commands/switch-account.md` in `~/.claude` (and in each account folder that does not share it): the slash command.
+- `<root>/bin/claude-switch`: a small `sh` script the command runs.
+
+The script never edits `profiles.json`. It writes a request (`<root>/cli/requests/<id>.req`: the text typed, `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID`) and waits up to 5 seconds for the answer; with no argument it prints `<root>/cli/accounts.txt`, which the extension keeps up to date. If VS Code is not running, nothing changes and the script says so.
+
+Every window looks at the requests. The window whose terminal runs that `claude` takes it at once; the others wait a moment and then take it if that window is closed. Taking it is an atomic rename, so exactly one window answers. It then:
+
+1. Looks up the account (id, name or email; exact, then unique prefix) and checks it is logged in.
+2. Switches, exactly like the Switch button.
+3. When the request comes from a terminal of this window (bash, zsh, fish, PowerShell, cmd): waits until the chat is idle (the status in `sessions/<pid>.json`), types `/exit`, and then `claude --resume <session>` with `CLAUDE_CONFIG_DIR` set to the account, in the same terminal. A chat that does not exit is terminated after 10 seconds. Cancel the notification to leave the session alone.
+4. Otherwise it only prints the `claude --resume` command to run.
+
+Chats of the Claude Code extension are reopened afterwards, with the same rules as a switch from the panel.
 
 ## What is shared and what is per account
 
@@ -104,6 +122,7 @@ If none is found, a notification and a banner in the panel offer to install it: 
 
 - Don't move or rename an account folder. Its Keychain item name depends on the exact path, so a moved folder looks logged out.
 - MCP servers added later with `claude mcp add --scope user` live in each account's `.claude.json`. Prefer project `.mcp.json` or plugins.
+- `/switch-account` needs the `!` commands of Claude Code to run in a POSIX shell (on Windows: Git Bash, which Claude Code already requires) and a terminal opened in VS Code to restart the session.
 - If Claude Code rewrites a shared file by replacing it, the file becomes **Separate**. Run **Unify** again.
 - On Windows, linking files may need Developer Mode. Folders use junctions and work without it.
 - A `CLAUDE_CONFIG_DIR` exported globally in your shell config overrides the extension in terminals.

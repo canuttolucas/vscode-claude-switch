@@ -11,6 +11,7 @@
 | `claudeSwitch.syncClaudeCodeExtension`  | `true`             | Write `CLAUDE_CONFIG_DIR` into `claudeCode.environmentVariables`                     |
 | `claudeSwitch.reloadAfterSwitch`        | `auto`             | Reload so open Claude Code chats reopen on the new account: `auto`, `ask` or `never` |
 | `claudeSwitch.writeShellEnvFiles`       | `true`             | Write `env.sh`, `env.fish`, `env.ps1` and `active`                                   |
+| `claudeSwitch.cliIntegration`           | `false`            | Install the `/switch-account` slash command for the Claude Code CLI                  |
 | `claudeSwitch.shareData`                | `true`             | Symlink sessions, memory, settings… from `~/.claude`                                 |
 | `claudeSwitch.shareExclude`             | caches, telemetry  | Entries of `~/.claude` that are not shared                                           |
 | `claudeSwitch.seedGlobalConfig`         | `true`             | Copy non-login preferences into new accounts once                                    |
@@ -42,6 +43,17 @@ Terminals outside VS Code can follow the active account too. Run **Claude Switch
 
 Terminals opened from a card set `CLAUDE_SWITCH_PINNED=1`, so the env files leave them on their own account.
 
+## Switching from inside Claude Code
+
+Run **Claude Switch: Install /switch-account for Claude Code CLI** once (or set `claudeSwitch.cliIntegration`). Start a new Claude Code session in an integrated terminal, then:
+
+```text
+/switch-account          list the accounts
+/switch-account work     switch to the account named, or with the email, "work"
+```
+
+It switches like the Switch button (new terminals, other windows and Claude Code chats follow). The session you typed it in restarts on the new account when it is idle, in the same terminal, with the same conversation. [How it works →](how-it-works.md#switch-account-in-the-claude-code-cli)
+
 ## Commands
 
 All commands are under **Claude Switch:** in the Command Palette. When run from there, the ones that need an account ask you to pick one.
@@ -57,3 +69,4 @@ All commands are under **Claude Switch:** in the Command Palette. When run from 
 | Open Terminal as This Account           | A shell as that account                            |
 | Unify Sessions & Memory with ~/.claude… | Merge separate entries into `~/.claude`            |
 | Install / Update Claude Code CLI…       | Guided install or update                           |
+| Install / Remove /switch-account…       | Add or remove the slash command of the Claude Code CLI |

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `/switch-account` in the Claude Code CLI. Run **Claude Switch: Install /switch-account for Claude Code CLI** once; then, in a Claude Code session in a VS Code terminal, `/switch-account` lists the accounts and `/switch-account work` (name, email or a unique start of either) switches to one, like the Switch button. The session restarts on the new account as soon as it is idle, in the same terminal, with the same conversation (`claude --resume`). Works in bash, zsh, fish, PowerShell and cmd. Outside a VS Code terminal it switches and prints the `claude --resume` command to run. Setting: `claudeSwitch.cliIntegration`.
+- Open Claude Code chats are now also detected on Windows, so `claudeSwitch.reloadAfterSwitch: auto` no longer has to ask there.
+
 ## 0.3.2
 
 - The background quota scan now runs every 30 minutes instead of every 5 (`claudeSwitch.quotaAutoRefreshMinutes`). Fewer requests keep clear of the rate limit of Claude's usage API: once hit, it leaves an account without quota for about an hour. A manual **Check Quota** still runs right away.

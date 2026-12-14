@@ -182,6 +182,17 @@
         "icon": "$(cloud-download)"
       },
       {
+        "command": "claudeSwitch.installCliIntegration",
+        "title": "Install /switch-account for Claude Code CLI",
+        "category": "Claude Switch",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "claudeSwitch.uninstallCliIntegration",
+        "title": "Remove /switch-account from Claude Code CLI",
+        "category": "Claude Switch"
+      },
+      {
         "command": "claudeSwitch.shellIntegration",
         "title": "Set Up Shell Integration…",
         "category": "Claude Switch",
@@ -471,6 +482,11 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Write `env.sh`, `env.fish`, `env.ps1` and `active` into the profiles folder, so shells outside VS Code can follow the active account (see *Set Up Shell Integration*)."
+        },
+        "claudeSwitch.cliIntegration": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Install the `/switch-account` slash command for the Claude Code CLI (a markdown file in `commands` plus a small shell script in `<profiles folder>/bin`). Typed in a terminal session, it switches the account and restarts that session on it with the same conversation. Use the *Install /switch-account* command to turn it on."
         },
         "claudeSwitch.shareData": {
           "type": "boolean",

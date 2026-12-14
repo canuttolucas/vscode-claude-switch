@@ -437,3 +437,173 @@ test('SpacedQueue dispose stops after the running job', async () => {
   await q.enqueue(['c']); // no-op after dispose
   assert.deepStrictEqual(ran, ['a']);
 });
+
+// ───────────────────────── /switch-account in the CLI ─────────────────────────
+
+test('resolveAccount: exact, prefix, ambiguous, none', () => {
+  const { resolveAccount } = require('../src/cliIntegration') as typeof import('../src/cliIntegration');
+  const rows = [
+    { id: 'default', name: 'Default', email: 'me@home.com', active: true, loggedIn: true },
+    { id: 'work', name: 'Work', email: 'me@corp.com', active: false, loggedIn: true },
+    { id: 'work-2', name: 'Work (2)', email: 'me2@corp.com', active: false, loggedIn: true },
+  ];
+  assert.deepStrictEqual(resolveAccount('WORK', rows), { ok: true, id: 'work' }); // exact beats prefix
+  assert.deepStrictEqual(resolveAccount('me@corp', rows), { ok: true, id: 'work' });
+  assert.deepStrictEqual(resolveAccount('def', rows), { ok: true, id: 'default' });
+  const amb = resolveAccount('me', rows);
+  assert.strictEqual(amb.ok, false);
+  assert.strictEqual(resolveAccount('nobody', rows).ok, false);
+  assert.strictEqual(resolveAccount('  ', rows).ok, false);
+});
+
+test('parseRequest reads key=value lines and rejects odd ids', () => {
+  const { parseRequest } = require('../src/cliIntegration') as typeof import('../src/cliIntegration');
+  const r = parseRequest('1-2', 'target=work\nclaudePid=1234\nsessionId=2cd2d902-b1fc-4802-8682-e99d2bf73411\n');
+  assert.deepStrictEqual(r, { id: '1-2', target: 'work', claudePid: 1234, sessionId: '2cd2d902-b1fc-4802-8682-e99d2bf73411' });
+  const bad = parseRequest('1-3', 'target=a=b\nclaudePid=abc\nsessionId=x; rm -rf /\n');
+  assert.deepStrictEqual(bad, { id: '1-3', target: 'a=b', claudePid: undefined, sessionId: undefined });
+});
+
+test('claimRequest: only one claimer wins', () => {
+  const { claimRequest, listRequests, parseRequest, writeResult } = require('../src/cliIntegration') as typeof import('../src/cliIntegration');
+  const dir = tmp();
+  fs.writeFileSync(path.join(dir, '10-1.req'), 'target=work\n');
+  const [r] = listRequests(dir);
+  assert.strictEqual(r.id, '10-1');
+  assert.ok(claimRequest(r.file, 111));
+  assert.strictEqual(claimRequest(r.file, 222), undefined);
+  assert.deepStrictEqual(listRequests(dir), []);
+  writeResult(dir, '10-1', 'done');
+  assert.strictEqual(fs.readFileSync(path.join(dir, '10-1.res'), 'utf8'), 'done\n');
+  assert.strictEqual(parseRequest('x', '').target, '');
+});
+
+test('install / outdated / uninstall keep files that are not ours', () => {
+  const ci = require('../src/cliIntegration') as typeof import('../src/cliIntegration');
+  const root = path.join(tmp(), 'root');
+  const claude = tmp();
+  const res = ci.installIntegration(root, [claude]);
+  assert.strictEqual(res.skipped.length, 0);
+  const md = path.join(claude, 'commands', 'switch-account.md');
+  assert.ok(fs.readFileSync(md, 'utf8').includes('!`"'));
+  assert.ok(fs.readFileSync(ci.cliPaths(root).shim, 'utf8').startsWith('#!/bin/sh\n'));
+  assert.strictEqual(ci.integrationOutdated(root, [claude]), false);
+  assert.strictEqual(ci.installIntegration(root, [claude]).written.length, 0); // idempotent
+
+  fs.writeFileSync(md, 'my own command\n');
+  assert.strictEqual(ci.installIntegration(root, [claude]).skipped.length, 1);
+  assert.strictEqual(fs.readFileSync(md, 'utf8'), 'my own command\n');
+  ci.uninstallIntegration(root, [claude]);
+  assert.ok(fs.existsSync(md)); // not ours: kept
+  assert.ok(!fs.existsSync(ci.cliPaths(root).shim));
+});
+
+test('shim: lists with no argument, and times out when nobody answers', () => {
+  if (process.platform === 'win32') return; // needs sh; covered by the manual run in Git Bash
+  const ci = require('../src/cliIntegration') as typeof import('../src/cliIntegration');
+  const root = path.join(tmp(), 'root');
+  ci.installIntegration(root, [tmp()]);
+  fs.writeFileSync(ci.cliPaths(root).accounts, 'LIST\n');
+  const shim = ci.cliPaths(root).shim;
+  assert.strictEqual(execFileSync(shim, [], { encoding: 'utf8' }), 'LIST\n');
+  // an answered request
+  const child = require('child_process').spawn(shim, ['work'], { env: { ...process.env, CLAUDE_PID: '5', CLAUDE_CODE_SESSION_ID: 'abcdef12-0000' } });
+  let out = '';
+  child.stdout.on('data', (d: Buffer) => (out += d));
+  return new Promise<void>((resolve) => {
+    const t = setInterval(() => {
+      const [r] = ci.listRequests(ci.cliPaths(root).requests);
+      if (!r) return;
+      clearInterval(t);
+      assert.deepStrictEqual(ci.parseRequest(r.id, fs.readFileSync(r.file, 'utf8')), { id: r.id, target: 'work', claudePid: 5, sessionId: 'abcdef12-0000' });
+      ci.writeResult(ci.cliPaths(root).requests, r.id, 'Switched.');
+      child.on('close', () => {
+        assert.strictEqual(out, 'Switched.\n');
+        resolve();
+      });
+    }, 50);
+  });
+});
+
+test('relaunchCommand quotes per shell and validates the session id', () => {
+  const { relaunchCommand, shellKind, ancestors } = require('../src/cliRestart') as typeof import('../src/cliRestart');
+  const id = '2cd2d902-b1fc-4802-8682-e99d2bf73411';
+  assert.strictEqual(relaunchCommand('posix', "/h/it's", id), `CLAUDE_CONFIG_DIR='/h/it'\\''s' claude --resume ${id}`);
+  assert.strictEqual(relaunchCommand('posix', undefined, id), `env -u CLAUDE_CONFIG_DIR claude --resume ${id}`);
+  assert.strictEqual(relaunchCommand('fish', "/h/it's", id), `env CLAUDE_CONFIG_DIR='/h/it\\'s' claude --resume ${id}`);
+  assert.strictEqual(relaunchCommand('pwsh', "C:\\h\\it's", id), `$env:CLAUDE_CONFIG_DIR='C:\\h\\it''s'; claude --resume ${id}`);
+  assert.strictEqual(relaunchCommand('pwsh', undefined, id), `Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue; claude --resume ${id}`);
+  assert.strictEqual(relaunchCommand('cmd', 'C:\\h', id), `set "CLAUDE_CONFIG_DIR=C:\\h" && claude --resume ${id}`);
+  assert.throws(() => relaunchCommand('posix', undefined, 'x; rm -rf /'));
+  assert.strictEqual(shellKind('C:\\Program Files\\Git\\bin\\bash.exe'), 'posix');
+  assert.strictEqual(shellKind('/usr/bin/fish'), 'fish');
+  assert.strictEqual(shellKind('C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'), 'pwsh');
+  assert.strictEqual(shellKind('nu'), undefined);
+  assert.deepStrictEqual(ancestors([{ pid: 3, ppid: 2 }, { pid: 2, ppid: 1 }, { pid: 1, ppid: 3 }], 3), [3, 2, 1]); // cycle-safe
+});
+
+test('restartSession waits for idle, exits, then relaunches', async () => {
+  const { restartSession } = require('../src/cliRestart') as typeof import('../src/cliRestart');
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'sessions'));
+  const pid = 424242;
+  const file = path.join(dir, 'sessions', `${pid}.json`);
+  fs.writeFileSync(file, JSON.stringify({ pid, status: 'busy' }));
+  const sent: string[] = [];
+  let alive = true;
+  let ticks = 0;
+  const opts = {
+    terminal: {
+      sendText: (t: string) => {
+        sent.push(t);
+        if (t === '/exit') alive = false;
+      },
+    },
+    pid,
+    sessionId: '2cd2d902-b1fc-4802-8682-e99d2bf73411',
+    kind: 'posix' as const,
+    configDir: '/acc',
+    configDirs: () => [dir],
+    cancelled: () => false,
+    alive: () => alive,
+    sleep: async () => {
+      if (++ticks === 3) fs.writeFileSync(file, JSON.stringify({ pid, status: 'idle' }));
+    },
+  };
+  assert.strictEqual(await restartSession(opts), 'restarted');
+  assert.deepStrictEqual(sent, ['/exit', "CLAUDE_CONFIG_DIR='/acc' claude --resume 2cd2d902-b1fc-4802-8682-e99d2bf73411"]);
+
+  // already gone: nothing is typed
+  sent.length = 0;
+  alive = false;
+  assert.strictEqual(await restartSession(opts), 'gone');
+  assert.strictEqual(sent.length, 0);
+
+  // stuck process: terminated, then relaunched
+  alive = true;
+  let killed = 0;
+  fs.writeFileSync(file, JSON.stringify({ pid, status: 'idle' }));
+  assert.strictEqual(
+    await restartSession({
+      ...opts,
+      terminal: { sendText: (t: string) => { sent.push(t); } },
+      kill: () => { alive = false; killed++; },
+    }),
+    'restarted',
+  );
+  assert.strictEqual(killed, 1);
+});
+
+test('parseWinProcs reads Get-CimInstance JSON (array or single object, null command line)', () => {
+  const { parseWinProcs } = require('../src/sessions') as typeof import('../src/sessions');
+  const out = parseWinProcs(JSON.stringify([
+    { ProcessId: 10, ParentProcessId: 4, CommandLine: null, KernelModeTime: 10_000_000, UserModeTime: 20_000_000 },
+    { ProcessId: 11, ParentProcessId: 10, CommandLine: 'claude.exe --output-format stream-json', KernelModeTime: 0, UserModeTime: 0 },
+  ]));
+  assert.deepStrictEqual(out, [
+    { pid: 10, ppid: 4, cpu: 3, cmd: '' },
+    { pid: 11, ppid: 10, cpu: 0, cmd: 'claude.exe --output-format stream-json' },
+  ]);
+  assert.strictEqual(parseWinProcs(JSON.stringify({ ProcessId: 7, ParentProcessId: 1 }))?.length, 1);
+  assert.strictEqual(parseWinProcs('not json'), undefined);
+});

@@ -6,14 +6,30 @@ import * as vscode from 'vscode';
 import { Activator, CLAUDE_CODE_EXTENSION_ID, claudeCodeConfigDir } from './activation';
 import { CARDS_VIEW_ID, CardsViewProvider } from './cardsView';
 import * as cli from './claude';
+import {
+  AccountRow,
+  claimRequest,
+  cliPaths,
+  formatAccounts,
+  installIntegration,
+  integrationOutdated,
+  listRequests,
+  parseRequest,
+  resolveAccount,
+  sweepRequests,
+  SwitchRequest,
+  uninstallIntegration,
+  writeResult,
+} from './cliIntegration';
+import { ancestors, relaunchCommand, restartSession, shellKind } from './cliRestart';
 import { LinkReport, removeLinks, seedGlobalConfig, syncLinks, unifyWithShared } from './links';
 import { sortByWeeklyReset, weeklyResetAt } from './model';
 import { SpacedQueue } from './queue';
-import { claudeCodeChats } from './sessions';
+import { claudeCodeChats, psTable } from './sessions';
 import { DEFAULT_CONFIG_DIR, DEFAULT_ID, Profile, ProfileStore } from './store';
 import { createAccountTerminal } from './terminal';
 import { AccountsTree, CliHealth, emailOf, isLoggedIn, planOf, ProfileState, profileTooltip, TreeHost, TreeNode } from './tree';
-import { canonicalDir, errorText, isDirectory, tildify } from './util';
+import { canonicalDir, errorText, isDirectory, tildify, writeFileAtomic } from './util';
 
 const USAGE_KEY = 'claudeSwitch.usage';
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
@@ -48,6 +64,11 @@ class Controller implements TreeHost, vscode.Disposable {
   private readonly loginWatches = new Map<string, () => void>();
   private binCache: string | null | undefined;
   private waitingForIdle = false;
+  private cliTimer: NodeJS.Timeout | undefined;
+  private cliScanning = false;
+  private lastAccountsText: string | undefined;
+  /** Requests seen but not claimed yet: first time seen, so another window owning the terminal gets a head start. */
+  private readonly cliSeen = new Map<string, number>();
   /** CLAUDE_CONFIG_DIR last applied in this window ('' = default). */
   private lastAppliedDir: string | undefined;
   private autoTimer: NodeJS.Timeout | undefined;
@@ -88,6 +109,7 @@ class Controller implements TreeHost, vscode.Disposable {
     await this.cleanUpPending();
     this.scheduleAutoQuota();
     this.notifyCliHealth();
+    this.syncCliIntegration(false);
   }
 
   /** Pending accounts left over from a window that reloaded mid-login. */
@@ -106,6 +128,7 @@ class Controller implements TreeHost, vscode.Disposable {
   dispose(): void {
     this.disposed = true;
     if (this.autoTimer) clearTimeout(this.autoTimer);
+    if (this.cliTimer) clearInterval(this.cliTimer);
     this.quota.dispose();
     for (const stop of [...this.loginWatches.values()]) stop();
     for (const d of this.disposables) d.dispose();
@@ -292,6 +315,7 @@ class Controller implements TreeHost, vscode.Disposable {
     this.tree.refresh();
     this.cards.update();
     this.updateStatus();
+    this.writeAccountsList();
     void vscode.commands.executeCommand('setContext', 'claudeSwitch.customActive', !this.store.active.isDefault);
   }
 
@@ -477,6 +501,7 @@ class Controller implements TreeHost, vscode.Disposable {
         if (['applyToTerminals', 'syncClaudeCodeExtension', 'writeShellEnvFiles'].some((k) => e.affectsConfiguration(`claudeSwitch.${k}`))) {
           void this.applyActive();
         }
+        if (e.affectsConfiguration('claudeSwitch.cliIntegration')) this.syncCliIntegration(true);
         if (e.affectsConfiguration('claudeSwitch.showStatusBar')) this.updateStatus();
         if (['resetDisplay', 'sortBy'].some((k) => e.affectsConfiguration(`claudeSwitch.${k}`))) this.render();
         if (['quotaAutoRefresh', 'quotaAutoRefreshMinutes'].some((k) => e.affectsConfiguration(`claudeSwitch.${k}`))) {
@@ -655,6 +680,8 @@ class Controller implements TreeHost, vscode.Disposable {
     });
     reg('claudeSwitch.shellIntegration', () => this.shellIntegration());
     reg('claudeSwitch.installCli', () => this.installCli());
+    reg('claudeSwitch.installCliIntegration', () => cfg().update('cliIntegration', true, vscode.ConfigurationTarget.Global));
+    reg('claudeSwitch.uninstallCliIntegration', () => cfg().update('cliIntegration', false, vscode.ConfigurationTarget.Global));
     reg('claudeSwitch.useTreeView', () => cfg().update('viewStyle', 'tree', vscode.ConfigurationTarget.Global));
     reg('claudeSwitch.useCardView', () => cfg().update('viewStyle', 'cards', vscode.ConfigurationTarget.Global));
     reg('claudeSwitch.sortByWeeklyReset', () => cfg().update('sortBy', 'weeklyReset', vscode.ConfigurationTarget.Global));
@@ -738,7 +765,7 @@ class Controller implements TreeHost, vscode.Disposable {
     }
   }
 
-  private async switchTo(p: Profile): Promise<void> {
+  private async switchTo(p: Profile, opts: { cli?: boolean } = {}): Promise<void> {
     const prev = this.store.active;
     this.store.setActive(p.id);
     await this.applyActive();
@@ -757,7 +784,8 @@ class Controller implements TreeHost, vscode.Disposable {
           : `Claude: switched to “${p.name}”${who}.`;
     const ext = this.hasClaudeCodeExtension() && cfg().get<boolean>('syncClaudeCodeExtension', true);
     void vscode.window.showInformationMessage(head + (ext ? ' New terminals and new Claude Code chats use it.' : ' New terminals use it.'));
-    if (prev.id !== p.id) await this.reopenClaudeCodeChats(p, true);
+    // From the CLI the caller reopens chats once its own terminal session has been restarted.
+    if (prev.id !== p.id && !opts.cli) await this.reopenClaudeCodeChats(p, true);
   }
 
   /**
@@ -804,6 +832,182 @@ class Controller implements TreeHost, vscode.Disposable {
     );
     if (a === 'Reload Now') await reload();
     else if (a === 'Reload When Idle') void this.reloadWhenIdle(p);
+  }
+
+  // ───────────────────────── /switch-account in the CLI ─────────────────────────
+
+  private cliEnabled(): boolean {
+    return cfg().get<boolean>('cliIntegration', false);
+  }
+
+  private claudeDirs(): string[] {
+    return this.store.all().map((p) => p.configDir);
+  }
+
+  /** Install, refresh or remove the slash command, and start or stop answering its requests. */
+  private syncCliIntegration(announce: boolean): void {
+    try {
+      if (this.cliEnabled()) {
+        if (announce || integrationOutdated(this.store.root, this.claudeDirs())) {
+          const res = installIntegration(this.store.root, this.claudeDirs());
+          this.log.appendLine(`[cli] installed /switch-account: ${res.written.length} file(s) written, ${res.skipped.length} skipped`);
+          if (res.skipped.length) {
+            void vscode.window.showWarningMessage(`Claude: left ${res.skipped.join(', ')} alone: it was not created by this extension.`);
+          } else if (announce) {
+            void vscode.window.showInformationMessage(
+              'Claude: /switch-account is ready. Start a new Claude Code session in the terminal to use it (type /switch-account to list accounts).',
+            );
+          }
+        }
+        this.lastAccountsText = undefined;
+        this.writeAccountsList();
+        if (!this.cliTimer) this.cliTimer = setInterval(() => void this.scanCliRequests(), 500);
+      } else {
+        if (this.cliTimer) clearInterval(this.cliTimer);
+        this.cliTimer = undefined;
+        if (announce) {
+          const removed = uninstallIntegration(this.store.root, this.claudeDirs());
+          this.log.appendLine(`[cli] removed ${removed.length} file(s) of /switch-account`);
+          void vscode.window.showInformationMessage('Claude: /switch-account removed.');
+        }
+      }
+    } catch (e) {
+      this.log.appendLine(`[cli] integration failed: ${errorText(e)}`);
+      void vscode.window.showErrorMessage(`Claude Account Switch: ${errorText(e)}`);
+    }
+  }
+
+  private accountRows(): AccountRow[] {
+    const activeId = this.store.active.id;
+    return this.store.all().map((p) => {
+      const st = this.stateOf(p.id);
+      return { id: p.id, name: p.name, email: emailOf(st), active: p.id === activeId, loggedIn: isLoggedIn(st), quota: cli.percentsText(st.usage) };
+    });
+  }
+
+  /** What `/switch-account` without argument prints. */
+  private writeAccountsList(): void {
+    if (!this.cliEnabled()) return;
+    const text = formatAccounts(this.accountRows());
+    if (text === this.lastAccountsText) return;
+    this.lastAccountsText = text;
+    try {
+      writeFileAtomic(cliPaths(this.store.root).accounts, text, 0o600);
+    } catch (e) {
+      this.log.appendLine(`[cli] cannot write the account list: ${errorText(e)}`);
+    }
+  }
+
+  /** The integrated terminal whose shell is an ancestor of the `claude` that asked. */
+  private async terminalForPid(pid: number): Promise<vscode.Terminal | undefined> {
+    const table = await psTable();
+    if (!table) return undefined;
+    const chain = new Set(ancestors(table, pid));
+    for (const t of vscode.window.terminals) {
+      const shellPid = await t.processId;
+      if (shellPid && chain.has(shellPid)) return t;
+    }
+    return undefined;
+  }
+
+  private async scanCliRequests(): Promise<void> {
+    if (this.cliScanning || this.disposed) return;
+    this.cliScanning = true;
+    try {
+      const dir = cliPaths(this.store.root).requests;
+      sweepRequests(dir);
+      const now = Date.now();
+      for (const r of listRequests(dir)) {
+        let text: string;
+        try {
+          text = fs.readFileSync(r.file, 'utf8');
+        } catch {
+          continue; // claimed by another window meanwhile
+        }
+        const req = parseRequest(r.id, text);
+        const firstSeen = this.cliSeen.get(r.id) ?? now;
+        this.cliSeen.set(r.id, firstSeen);
+        // The window that owns the terminal answers at once; the others wait a moment, in case it is open.
+        const terminal = req.claudePid ? await this.terminalForPid(req.claudePid) : undefined;
+        if (!terminal && now - firstSeen < 1500) continue;
+        const claimed = claimRequest(r.file, process.pid);
+        this.cliSeen.delete(r.id);
+        if (!claimed) continue;
+        await this.handleCliRequest(req, terminal);
+      }
+      for (const [id, t] of [...this.cliSeen]) if (now - t > 30_000) this.cliSeen.delete(id);
+    } catch (e) {
+      this.log.appendLine(`[cli] request scan failed: ${errorText(e)}`);
+    } finally {
+      this.cliScanning = false;
+    }
+  }
+
+  private async handleCliRequest(req: SwitchRequest, terminal: vscode.Terminal | undefined): Promise<void> {
+    const dir = cliPaths(this.store.root).requests;
+    const answer = (msg: string) => {
+      this.log.appendLine(`[cli] “${req.target}” → ${msg}`);
+      writeResult(dir, req.id, msg);
+    };
+    try {
+      this.store.reload();
+      const hit = resolveAccount(req.target, this.accountRows());
+      if (!hit.ok) return answer(hit.message);
+      const p = this.store.get(hit.id);
+      if (!p) return answer('That account no longer exists.');
+      await this.refreshProfile(p);
+      if (!isLoggedIn(this.stateOf(p.id))) return answer(`“${p.name}” is not logged in. Log it in from the Claude Accounts panel first.`);
+
+      const wasActive = this.store.active.id === p.id;
+      await this.switchTo(p, { cli: true });
+
+      const kind = terminal ? shellKind((terminal.creationOptions as vscode.TerminalOptions).shellPath ?? vscode.env.shell) : undefined;
+      const configDir = p.isDefault ? undefined : p.configDir;
+      if (terminal && kind && req.claudePid && req.sessionId) {
+        const head = wasActive ? `“${p.name}” was already active` : `Switched to “${p.name}”`;
+        answer(`${head}. This session restarts on it (same conversation) as soon as it is idle.`);
+        void this.restartCliSession(p, terminal, kind, configDir, req.claudePid, req.sessionId);
+        return;
+      }
+      const resume = req.sessionId ? `claude --resume ${req.sessionId}` : 'claude --continue';
+      answer(`Switched to “${p.name}”. To use it in this session, exit and run: ${resume}`);
+      void this.reopenClaudeCodeChats(p, false);
+    } catch (e) {
+      answer(`Failed: ${errorText(e)}`);
+    }
+  }
+
+  private async restartCliSession(
+    p: Profile,
+    terminal: vscode.Terminal,
+    kind: NonNullable<ReturnType<typeof shellKind>>,
+    configDir: string | undefined,
+    pid: number,
+    sessionId: string,
+  ): Promise<void> {
+    const outcome = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Claude: restarting the terminal session on “${p.name}” once it is idle…`,
+        cancellable: true,
+      },
+      (_progress, token) =>
+        restartSession({
+          terminal,
+          pid,
+          sessionId,
+          kind,
+          configDir,
+          configDirs: () => this.chatConfigDirs(),
+          cancelled: () => token.isCancellationRequested || this.disposed,
+          log: (l) => this.log.appendLine(l),
+        }),
+    );
+    this.log.appendLine(`[cli] restart of claude ${pid}: ${outcome}`);
+    if (outcome === 'timeout') {
+      void vscode.window.showWarningMessage(`Claude: the session did not become idle. Restart it yourself: ${relaunchCommand(kind, configDir, sessionId)}`);
+    }
+    if (outcome !== 'cancelled') void this.reopenClaudeCodeChats(p, false);
   }
 
   /** Config folders a chat process may have been started with (status files live in <dir>/sessions). */

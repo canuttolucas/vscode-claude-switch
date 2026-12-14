@@ -13,7 +13,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
-interface Proc {
+export interface Proc {
   pid: number;
   ppid: number;
   cpu: number; // seconds of CPU time
@@ -47,8 +47,46 @@ export function isClaudeChatCommand(cmd: string): boolean {
   return /claude/i.test(cmd) && /--output-format(?:=|\s+)stream-json/.test(cmd);
 }
 
-function psTable(): Promise<Proc[] | undefined> {
-  if (process.platform === 'win32') return Promise.resolve(undefined);
+/** Output of `Get-CimInstance Win32_Process | ConvertTo-Json` → process table (CPU time in seconds). */
+export function parseWinProcs(json: string): Proc[] | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    return undefined;
+  }
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : [];
+  const out: Proc[] = [];
+  for (const r of list as Record<string, unknown>[]) {
+    const pid = Number(r.ProcessId);
+    if (!Number.isInteger(pid)) continue;
+    out.push({
+      pid,
+      ppid: Number(r.ParentProcessId) || 0,
+      cpu: ((Number(r.KernelModeTime) || 0) + (Number(r.UserModeTime) || 0)) / 1e7, // 100 ns units
+      cmd: typeof r.CommandLine === 'string' ? r.CommandLine : '',
+    });
+  }
+  return out;
+}
+
+function winPsTable(): Promise<Proc[] | undefined> {
+  const script =
+    '[Console]::OutputEncoding=[Text.Encoding]::UTF8; ' +
+    'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine,KernelModeTime,UserModeTime | ConvertTo-Json -Compress';
+  return new Promise((resolve) => {
+    const child = execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { timeout: 15_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
+      (err, stdout) => resolve(err ? undefined : parseWinProcs(String(stdout))),
+    );
+    child.stdin?.end();
+  });
+}
+
+export function psTable(): Promise<Proc[] | undefined> {
+  if (process.platform === 'win32') return winPsTable();
   return new Promise((resolve) => {
     const child = execFile(
       '/bin/ps',
